@@ -4,6 +4,7 @@ import copy
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from causal_router.demo import make_demo
@@ -24,7 +25,7 @@ class JournalAcceptanceTests(unittest.TestCase):
 
     def test_missing_policy_witness_cannot_be_recreated(self):
         self.seed()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM metadata WHERE name='policy_sha256'")
         before = self.path.read_bytes()
         changed = copy.deepcopy(self.policy)
@@ -35,7 +36,7 @@ class JournalAcceptanceTests(unittest.TestCase):
 
     def test_missing_metadata_table_does_not_mutate_history(self):
         self.seed()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP TABLE metadata")
         before = self.path.read_bytes()
         with self.assertRaisesRegex(ValueError, "journal schema incomplete"):
@@ -43,7 +44,7 @@ class JournalAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_unrelated_database_is_preserved(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE owner_data(value TEXT)")
             db.execute("INSERT INTO owner_data VALUES ('preserve')")
         before = self.path.read_bytes()
@@ -66,13 +67,13 @@ class JournalAcceptanceTests(unittest.TestCase):
     def test_failed_insert_rolls_back_database_and_engine(self):
         with Session(self.path, self.policy) as session:
             before = session.summary()
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON events "
                            "BEGIN SELECT RAISE(ABORT, 'injected write failure'); END")
             with self.assertRaisesRegex(sqlite3.IntegrityError, "injected write failure"):
                 session.ingest(self.events[0])
             self.assertEqual(session.summary(), before)
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
                 db.execute("DROP TRIGGER fail_insert")
             session.ingest(self.events[0])
@@ -81,7 +82,7 @@ class JournalAcceptanceTests(unittest.TestCase):
 
     def test_recomputed_hash_cannot_certify_false_result(self):
         self.seed()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             parent, event = db.execute("SELECT previous_hash,event_json FROM events").fetchone()
             result = '{"authority":"research_only","execution_allowed":false,"forged":true}'
             db.execute("UPDATE events SET result_json=?,entry_hash=?", (result, _record_hash(parent, event, result)))
