@@ -1,13 +1,97 @@
-from __future__ import annotations
+"""Causal, atomic event transitions. All outputs remain research-only."""
 
 import copy
-from dataclasses import dataclass, field
+import math
+import re
+from dataclasses import asdict, dataclass
 
 from .learning import AdaptiveRegressor
 
+
+def number(value, name, low, high):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not low <= value <= high):
+        raise ValueError(f"{name}: finite number in [{low}, {high}] required")
+    return float(value)
+
+
+def integer(value, name, low=0, high=2**53-1):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{name}: integer in [{low}, {high}] required")
+    return value
+
+
+def identity(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+        raise ValueError("invalid identity")
+    return value
+
+
+def digest(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise ValueError("SHA-256 hex digest required")
+    return value
+
+
+@dataclass
+class Policy:
+    feature_names: tuple
+    reviewed: dict
+    sources: tuple
+    min_feedback: int = 8
+    max_feature_age: int = 60000
+    uncertainty_penalty: float = .25
+    switch_penalty: float = .02
+    min_score: float = 0.
+    max_drawdown: float = 5.
+    max_pending: int = 10000
+
+    def __post_init__(self):
+        self.feature_names = tuple(self.feature_names)
+        self.sources = tuple(self.sources)
+        if not 1 <= len(self.feature_names) <= 64:
+            raise ValueError("1..64 feature names required")
+        for name in self.feature_names: identity(name)
+        if len(set(self.feature_names)) != len(self.feature_names):
+            raise ValueError("duplicate feature names")
+        integer(self.min_feedback, "min_feedback", 1, 1000000)
+        integer(self.max_feature_age, "max_feature_age", 1)
+        integer(self.max_pending, "max_pending", 1, 100000)
+        number(self.uncertainty_penalty, "uncertainty_penalty", 0, 100)
+        number(self.switch_penalty, "switch_penalty", 0, 2)
+        number(self.min_score, "min_score", -1, 1)
+        number(self.max_drawdown, "max_drawdown", .01, 1000000)
+        if not isinstance(self.reviewed, dict) or len(self.reviewed) > 1000:
+            raise ValueError("reviewed mapping required, at most 1000 candidates")
+        if not self.sources or len(self.sources) != len(set(self.sources)):
+            raise ValueError("distinct approved source digests required")
+        for source in self.sources: digest(source)
+        for key, record in self.reviewed.items():
+            if not isinstance(key, str) or len(key.split("@")) != 2:
+                raise ValueError("review key must be candidate@version")
+            for part in key.split("@"): identity(part)
+            if not isinstance(record, dict) or set(record) != {
+                "evidence_digest", "source_digest", "asset", "timeframe"
+            }:
+                raise ValueError("review record schema mismatch")
+            digest(record["evidence_digest"])
+            digest(record["source_digest"])
+            if record["source_digest"] not in self.sources:
+                raise ValueError("reviewed candidate source not approved")
+            identity(record["asset"])
+            identity(record["timeframe"])
+        self.reviewed = copy.deepcopy(self.reviewed)
+
+    def to_dict(self):
+        result = asdict(self)
+        result["feature_names"] = list(self.feature_names)
+        result["sources"] = list(self.sources)
+        return result
+
+
 FIELDS = {
-    "candidate": {"candidate_id", "version", "evidence_digest", "source_digest", "asset",
-                  "timeframe", "feature_names", "expires_at", "split"},
+    "candidate": {"candidate_id", "version", "evidence_digest", "source_digest",
+                  "asset", "timeframe", "feature_names", "expires_at", "split"},
     "decision": {"decided_at", "asset", "timeframe", "source_digest", "feature_names",
                  "features", "event_time", "available_at", "split"},
     "outcome": {"event_time", "decision_id", "rewards", "split", "reward_basis"},
@@ -15,87 +99,23 @@ FIELDS = {
 }
 
 
-def identity(value):
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("non-empty string identifier required")
-    if len(value) > 128 or any(c in value for c in " \t\r\n/\\"):
-        raise ValueError("identifier contains forbidden characters")
-    return value
-
-
-def digest(value):
-    if not isinstance(value, str) or len(value) != 64:
-        raise ValueError("64-character hex digest required")
-    try:
-        int(value, 16)
-    except ValueError as exc:
-        raise ValueError("64-character hex digest required") from exc
-    return value.lower()
-
-
-def integer(value, name):
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer")
-    return value
-
-
-def number(value, name, lo=-1e9, hi=1e9):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be numeric")
-    value = float(value)
-    if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError(f"{name} must be finite")
-    if not lo <= value <= hi:
-        raise ValueError(f"{name} outside allowed range")
-    return value
-
-
-@dataclass(frozen=True)
-class Policy:
-    feature_names: tuple[str, ...]
-    reviewed: dict
-    sources: tuple[str, ...]
-    min_feedback: int = 5
-    uncertainty_penalty: float = 1.0
-    min_score: float = 0.0
-    switch_penalty: float = 0.0
-    max_drawdown: float = 1e9
-    max_feature_age: int = 10
-    max_pending: int = 1000
-
-
-@dataclass
 class Engine:
-    policy: Policy
-    candidates: dict = field(default_factory=dict)
-    models: dict = field(default_factory=dict)
-    pending: dict = field(default_factory=dict)
-    completed: set = field(default_factory=set)
-    seen: set = field(default_factory=set)
-    last_observed: int = -1
-    slot_clock: dict = field(default_factory=dict)
-    slot_steps: dict = field(default_factory=dict)
-    incumbents: dict = field(default_factory=dict)
-    risk: dict = field(default_factory=dict)
-    failures: list = field(default_factory=list)
-    metrics: dict = field(default_factory=lambda: {
-        "decisions": 0, "abstentions": 0, "settled": 0, "learned_rewards": 0,
-        "selected_settled": 0, "selected_net_reward": 0., "prediction_squared_error": 0.,
-    })
-
-    def summary(self):
-        m = dict(self.metrics)
-        m["selected_net_reward"] = float(m["selected_net_reward"])
-        m["prediction_squared_error"] = float(m["prediction_squared_error"])
-        return {
-            "authority": "research_only",
-            "execution_allowed": False,
-            "candidates": len(self.candidates),
-            "pending": len(self.pending),
-            "completed": len(self.completed),
-            "metrics": m,
-            "failure_reviews": copy.deepcopy(self.failures[-20:]),
-        }
+    def __init__(self, policy):
+        self.policy = copy.deepcopy(policy)
+        self.candidates = {}
+        self.models = {}
+        self.pending = {}
+        self.completed = set()
+        self.seen = set()
+        self.last_observed = -1
+        self.slot_clock = {}
+        self.slot_steps = {}
+        self.incumbents = {}
+        self.risk = {}
+        self.failures = []
+        self.metrics = {"decisions": 0, "abstentions": 0, "settled": 0,
+                        "learned_rewards": 0, "selected_net_reward": 0.,
+                        "selected_settled": 0, "prediction_squared_error": 0.}
 
     def apply(self, event):
         # Isolate an entire transition: validation or numerical failure cannot
@@ -254,3 +274,10 @@ class Engine:
             raise ValueError("unknown candidate")
         self.candidates[key]["revoked"] = True
         return {"revoked": key}
+
+    def summary(self):
+        return copy.deepcopy({"authority": "research_only", "execution_allowed": False,
+                              "candidates": len(self.candidates), "events": len(self.seen),
+                              "pending": len(self.pending), "last_observed": self.last_observed,
+                              "metrics": self.metrics, "risk_by_slot": self.risk,
+                              "failure_reviews": self.failures})
