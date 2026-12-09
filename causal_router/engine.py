@@ -219,13 +219,18 @@ class Engine:
                   "uncertainty_is_calibrated": False}
         # Even abstained decisions collect full shadow labels for warm-up.
         if predictions:
-            self.pending[event["id"]] = {"result": copy.deepcopy(result), "features": list(x)}
+            self.pending[event["id"]] = {"result": copy.deepcopy(result), "features": list(x),
+                                       "split": event["split"]}
         return result
 
     def _outcome(self, event):
         identity(event["decision_id"])
         pending = self.pending.get(event["decision_id"])
         if pending is None: raise ValueError("unknown or already settled decision")
+        # A decision and the feedback that trains it must sit in the same split;
+        # otherwise a shadow outcome silently trains a development decision.
+        if event["split"] != pending["split"]:
+            raise ValueError("outcome split must match the decision it settles")
         d = pending["result"]
         end = integer(event["event_time"], "event_time")
         if not d["decided_at"] < end <= event["observed_at"]:
