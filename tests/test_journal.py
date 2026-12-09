@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from causal_router.demo import make_demo
@@ -44,7 +45,7 @@ class JournalTests(unittest.TestCase):
             policy, events, _ = make_demo(steps=1, seed=7)
             with Session(path, policy) as session:
                 session.ingest(events[0])
-            with sqlite3.connect(path) as database:
+            with closing(sqlite3.connect(path)) as database, database:
                 database.execute(
                     "UPDATE events SET result_json=? WHERE sequence=1",
                     (json.dumps({"forged": True}),),
